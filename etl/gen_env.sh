@@ -4,28 +4,46 @@
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")"
 
-command -v openssl >/dev/null || { echo 'Нужен openssl' >&2; exit 1; }
+# Проверка зависимостей
+command -v openssl >/dev/null || { echo '❌ Нужен openssl' >&2; exit 1; }
 
-if [[ -e .env ]]; then
-  echo '.env уже существует — не перезаписываю.' >&2
-  echo 'Заполни пустые секреты вручную или удали файл и запусти снова.' >&2
+# Проверка наличия шаблона
+if [[ ! -f .env.example ]]; then
+  echo '❌ .env.example не найден' >&2
   exit 1
 fi
 
+# Проверка существующего .env
+if [[ -e .env ]]; then
+  echo '⚠️  .env уже существует — не перезаписываю.' >&2
+  echo '   Заполни пустые секреты вручную или удали файл и запусти снова.' >&2
+  exit 1
+fi
+
+# Копирование шаблона
 cp .env.example .env
 chmod 600 .env
+echo '✓ .env создан из .env.example, права 600'
 
 # Подставляем значение ТОЛЬКО в строку вида ^KEY=$ (пустое значение),
 # поэтому уже заполненные поля и несекретные настройки не затрагиваются.
 set_secret() {
-  sed -i "s|^${1}=\$|${1}=${2}|" .env
+  local key="$1" value="$2"
+  if grep -q "^${key}=\$" .env; then
+    sed -i "s|^${key}=\$|${key}=${value}|" .env
+    echo "  ✓ ${key}"
+  fi
 }
 
-# Redis для кэша и rate-limit — пароль общий.
+echo
+echo 'Генерация секретов...'
+
+# Redis для кэша и rate-limit — пароль общий (это один инстанс).
 redis_pass="$(openssl rand -hex 32)"
 set_secret REDIS_PASSW            "$redis_pass"
 set_secret RATELIMIT_REDIS_PASSW  "$redis_pass"
 
+# Остальные секреты — каждый уникальный
 for key in \
   SECRET_KEY \
   JWT_SECRET_KEY \
@@ -44,11 +62,11 @@ do
   set_secret "$key" "$(openssl rand -hex 32)"
 done
 
-echo '✓ .env создан, секреты сгенерированы, права 600.'
+echo
+echo '✓ Все секреты сгенерированы'
 echo
 
-# --- Сверка полноты конфигурации ugc-content -------------------------------
-# У сервиса нет значений по умолчанию: пустая переменная = отказ старта.
+# Сверка полноты конфигурации ugc-content
 echo 'Проверка обязательных переменных ugc-content:'
 missing=0
 for key in \
@@ -64,20 +82,21 @@ for key in \
   OTEL_TRACES_EXPORTER OTEL_EXPORTER_OTLP_ENDPOINT
 do
   if ! grep -qE "^${key}=..*" .env; then
-    echo "  пусто: ${key}" >&2
+    echo "  ❌ пусто: ${key}" >&2
     missing=1
   fi
 done
 if [[ "$missing" -eq 0 ]]; then
-  echo '  ✓ все 28 заданы'
+  echo '  ✓ все обязательные переменные заданы'
 else
-  echo '  ВНИМАНИЕ: заполни перечисленные переменные, иначе ugc-content не стартует.' >&2
+  echo '  ⚠️  ВНИМАНИЕ: заполни перечисленные переменные, иначе ugc-content не стартует.' >&2
 fi
 echo
 
 echo 'Осталось заполнить вручную (Yandex OAuth):'
-grep -nE '^YANDEX_CLIENT_(ID|SECRET)=$' .env || echo '  (уже заполнено)'
+grep -nE '^YANDEX_CLIENT_(ID|SECRET)=$' .env || echo '  ✓ уже заполнено'
 echo
+
 echo 'Если PostgreSQL уже поднимался раньше, создай БД и роли ugc-content вручную:'
 echo '  docker compose up -d theatre-db'
 echo '  docker compose exec -T theatre-db sh -c '"'"'psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d postgres -f /docker-entrypoint-initdb.d/03-ugc-content-db.sql'"'"'

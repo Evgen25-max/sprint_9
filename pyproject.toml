@@ -1,4 +1,3 @@
-# каталог: <корень репозитория>/pyproject.toml
 [tool.ruff]
 line-length = 100
 target-version = "py310"
