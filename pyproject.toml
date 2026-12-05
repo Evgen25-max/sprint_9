@@ -6,6 +6,7 @@ src = ["etl/ugc-content/src"]
 extend-exclude = [
     "tools",
     "etl/app",
+    "etl/etl",
     "etl/fastapi",
     "etl/auth-service",
     "etl/ugc-api",
