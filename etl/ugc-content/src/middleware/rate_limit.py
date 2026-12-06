@@ -8,15 +8,14 @@ import logging
 import math
 import time
 import uuid
+from typing import Any
 
 from redis.asyncio import Redis
-from typing import Any
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
 from core.http import trusted_client_ip
-
 
 logger = logging.getLogger(__name__)
 
