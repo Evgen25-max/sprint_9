@@ -51,3 +51,5 @@ opentelemetry-instrumentation-wsgi==0.49b0
 opentelemetry-instrumentation-redis==0.49b0
 opentelemetry-instrumentation-psycopg2==0.49b0
 opentelemetry-instrumentation-logging==0.49b0
+confluent-kafka==2.6.1
+prometheus-client==0.21.1

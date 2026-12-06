@@ -1,9 +1,14 @@
-"""Sliding window log по IP. Redis лёг -> пропускаем."""
+# каталог: etl/ugc-content/src/middleware/rate_limit.py
+"""Sliding window log по IP на атомарном Lua-скрипте.
+В окне хранятся ТОЛЬКО разрешённые запросы.
+Redis лёг -> fail-open с коротким cooldown.
+"""
 
 import logging
 import math
 import time
 import uuid
+from typing import Any
 
 from redis.asyncio import Redis
 from starlette.middleware.base import BaseHTTPMiddleware
@@ -14,6 +19,39 @@ from core.http import trusted_client_ip
 
 logger = logging.getLogger(__name__)
 
+# KEYS[1] = ключ окна
+# ARGV = now_ms, window_ms, limit, member
+# Возврат: {allowed, remaining, reset_ms} — только целые (Lua->Redis обрезает float).
+_RATE_LIMIT_LUA = """
+local key       = KEYS[1]
+local now_ms    = tonumber(ARGV[1])
+local window_ms = tonumber(ARGV[2])
+local limit     = tonumber(ARGV[3])
+local member    = ARGV[4]
+
+redis.call('ZREMRANGEBYSCORE', key, '-inf', now_ms - window_ms)
+
+local count = redis.call('ZCARD', key)
+local allowed = 0
+if count < limit then
+    redis.call('ZADD', key, now_ms, member)
+    count = count + 1
+    allowed = 1
+end
+
+redis.call('PEXPIRE', key, window_ms + 1000)
+
+local oldest = redis.call('ZRANGE', key, 0, 0, 'WITHSCORES')
+local reset_ms
+if oldest[2] then
+    reset_ms = tonumber(oldest[2]) + window_ms
+else
+    reset_ms = now_ms + window_ms
+end
+
+return {allowed, limit - count, reset_ms}
+"""
+
 
 class RateLimitMiddleware(BaseHTTPMiddleware):
     EXEMPT_PREFIXES = (
@@ -23,10 +61,27 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         '/api/v1/ugc-content/openapi.json',
     )
 
-    def __init__(self, app, max_requests: int = 300, window_seconds: int = 60) -> None:
+    def __init__(
+        self,
+        app,
+        max_requests: int = 300,
+        window_seconds: int = 60,
+        degraded_cooldown_seconds: float = 5.0,
+    ) -> None:
         super().__init__(app)
         self.max_requests = max_requests
         self.window = window_seconds
+        self._cooldown = degraded_cooldown_seconds
+        self._degraded_until = 0.0
+        self._script: Any = None
+        self._script_client: Redis | None = None
+
+    def _get_script(self, client: Redis) -> Any:
+        """register_script даёт EVALSHA с автоматическим fallback на EVAL."""
+        if self._script is None or self._script_client is not client:
+            self._script = client.register_script(_RATE_LIMIT_LUA)
+            self._script_client = client
+        return self._script
 
     async def dispatch(self, request: Request, call_next):
         if any(request.url.path.startswith(p) for p in self.EXEMPT_PREFIXES):
@@ -36,12 +91,22 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         if redis_client is None:
             return await call_next(request)
 
+        # Короткий circuit breaker: не платим таймаутом на каждом запросе,
+        # пока Redis заведомо лежит. Через cooldown пробуем снова.
+        if time.monotonic() < self._degraded_until:
+            return await call_next(request)
+
         key = f'ratelimit:ugc-content:{trusted_client_ip(request)}'
         try:
             allowed, remaining, reset_at = await self._check(key, redis_client)
         except Exception as exc:  # noqa: BLE001
-            logger.warning('Rate-limit Redis недоступен, fail-open: %s', exc)
+            self._degraded_until = time.monotonic() + self._cooldown
+            logger.warning(
+                'Rate-limit Redis недоступен, fail-open на %.1fs: %s', self._cooldown, exc
+            )
             return await call_next(request)
+
+        self._degraded_until = 0.0
 
         if not allowed:
             retry_after = max(1, math.ceil(reset_at - time.time()))
@@ -61,17 +126,11 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         return response
 
     async def _check(self, key: str, redis_client: Redis) -> tuple[bool, int, float]:
-        now = time.time()
-        member = f'{now}:{uuid.uuid4().hex[:8]}'
-        pipe = redis_client.pipeline(transaction=True)
-        pipe.zremrangebyscore(key, 0, now - self.window)
-        pipe.zadd(key, {member: now})
-        pipe.zcard(key)
-        pipe.expire(key, self.window + 1)
-        pipe.zrange(key, 0, 0, withscores=True)
-        results = await pipe.execute()
-
-        count = int(results[2])
-        oldest = results[4]
-        reset_at = float(oldest[0][1]) + self.window if oldest else now + self.window
-        return count <= self.max_requests, max(0, self.max_requests - count), reset_at
+        now_ms = int(time.time() * 1000)
+        member = f'{now_ms}:{uuid.uuid4().hex[:8]}'
+        result = await self._get_script(redis_client)(
+            keys=[key],
+            args=[now_ms, self.window * 1000, self.max_requests, member],
+        )
+        allowed, remaining, reset_ms = (int(v) for v in result)
+        return bool(allowed), remaining, reset_ms / 1000.0

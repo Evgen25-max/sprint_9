@@ -1,11 +1,18 @@
-# каталог: etl/ugc-content/src/models/ugc.py
 """Схема UGC-контента.
 
-user_id и film_id — ссылки на другие сервисы (auth и каталог), поэтому
-без cross-database FK: целостность субъекта обеспечивает JWT.
+user_id — ссылка на auth-service, целостность субъекта обеспечивает JWT.
+
+film_id ссылается на ЛОКАЛЬНУЮ реплику справочника films. Это не источник
+истины: таблицу наполняет ugc-content-sync из событий каталога (Kafka
+catalog.films). При расхождении прав каталог. Благодаря FK внутри своей БД
+ссылка на несуществующий фильм невозможна физически.
+
+ЗАПРЕЩЕНО: TRUNCATE films и любые массовые удаления из неё — CASCADE
+унесёт пользовательские лайки, рецензии и закладки. Консьюмер и сверка
+делают только upsert и точечный delete по id.
 
 Модуль НЕ импортирует core.config: имя схемы берётся из окружения напрямую,
-чтобы миграции работали без прикладных переменных. Нет переменной -> KeyError.
+чтобы миграции работали без прикладных переменных.
 
 ВАЖНО: sqlalchemy.text импортируется как sa_text — в Review есть колонка
 `text`, которая внутри тела класса перекрывает модульное имя.
@@ -34,18 +41,36 @@ from db.base import Base
 SCHEMA = os.environ['UGC_CONTENT_SCHEMA']
 
 
+class Film(Base):
+    """Локальная проекция справочника фильмов: только идентификаторы.
+
+    Названия, жанры и прочее принадлежат каталогу и здесь не дублируются.
+    """
+
+    __tablename__ = 'films'
+    __table_args__ = ({'schema': SCHEMA},)
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
+    synced_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=sa_text('now()')
+    )
+
+
 class Like(Base):
     __tablename__ = 'likes'
     __table_args__ = (
         CheckConstraint('score BETWEEN 0 AND 10', name='ck_likes_score_range'),
-        # index-only scan для AVG/COUNT по фильму (дал p99 25 мс в исследовании)
         Index('ix_likes_film_score', 'film_id', 'score'),
         Index('ix_likes_user_created', 'user_id', sa_text('created_at DESC')),
         {'schema': SCHEMA},
     )
 
     user_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
-    film_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
+    film_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey(f'{SCHEMA}.films.id', ondelete='CASCADE', name='fk_likes_film_id'),
+        primary_key=True,
+    )
     score: Mapped[int] = mapped_column(SmallInteger, nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=sa_text('now()')
@@ -71,7 +96,11 @@ class Review(Base):
     id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), primary_key=True, server_default=sa_text('gen_random_uuid()')
     )
-    film_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    film_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey(f'{SCHEMA}.films.id', ondelete='CASCADE', name='fk_reviews_film_id'),
+        nullable=False,
+    )
     user_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
     text: Mapped[str] = mapped_column(Text, nullable=False)
     likes_count: Mapped[int] = mapped_column(
@@ -116,7 +145,11 @@ class Bookmark(Base):
     )
 
     user_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
-    film_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
+    film_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey(f'{SCHEMA}.films.id', ondelete='CASCADE', name='fk_bookmarks_film_id'),
+        primary_key=True,
+    )
     added_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=sa_text('now()')
     )

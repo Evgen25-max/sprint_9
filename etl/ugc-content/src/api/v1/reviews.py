@@ -3,6 +3,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, Query, status
 
 from api.deps import get_ugc_service
+from api.pagination import PaginationParams
 from core.auth import AuthUser, require_user
 from models.schemas import (
     ReviewCreate,
@@ -42,11 +43,12 @@ async def list_reviews(
     film_id: UUID,
     sort: ReviewSort = Query(ReviewSort.created_at),
     order: SortOrder = Query(SortOrder.desc),
-    page: int = Query(1, ge=1),
-    page_size: int = Query(20, ge=1, le=100),
+    pagination: PaginationParams = Depends(),
     service: UGCService = Depends(get_ugc_service),
 ) -> ReviewPageOut:
-    return await service.list_reviews(film_id, sort.value, order.value, page, page_size)
+    return await service.list_reviews(
+        film_id, sort.value, order.value, pagination.page, pagination.page_size
+    )
 
 
 @router.patch('/reviews/{review_id}', response_model=ReviewOut, summary='Изменить рецензию')

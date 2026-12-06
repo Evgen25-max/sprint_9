@@ -1,8 +1,11 @@
+
 from __future__ import annotations
 
 import uuid
+
 from django.core.validators import MaxValueValidator, MinValueValidator
 from django.db import models
+from django.db.models import Q
 from django.utils.translation import gettext_lazy as _
 
 
@@ -187,3 +190,58 @@ class PersonFilmWork(UUIDMixin):
                 name='idx_pfw_person_id_film_work_id',
             ),
         ]
+
+
+class FilmOutboxEvent(models.TextChoices):
+    """Тип события справочника фильмов для внешних потребителей."""
+
+    UPSERT = 'upsert', 'film created or updated'
+    DELETED = 'deleted', 'film deleted'
+
+
+class FilmOutbox(models.Model):
+    """Transactional outbox справочника фильмов.
+
+    Строку пишет ТРИГГЕР content.film_outbox_capture() в той же транзакции,
+    что и изменение film_work. Это даёт атомарность «изменение + событие»
+    без распределённой транзакции и без двойной записи.
+
+    Почему триггер, а не сигналы Django: post_save/post_delete не срабатывают
+    на QuerySet.update(), bulk_create(), bulk_update() и сырой SQL.
+    Триггер ловит любой путь записи, включая внешнего писателя в БД.
+
+    Релей (management-команда relay_film_outbox) вычитывает строки с
+    published_at IS NULL и публикует их в Kafka. До успешной публикации
+    строка остаётся в очереди и переживает падение процесса и недоступность
+    брокера. После отправки строка НЕ удаляется: published_at служит журналом.
+
+    Модель техническая, в админке не регистрируется — поэтому verbose_name
+    без gettext: значения не попадают в пользовательский интерфейс.
+    """
+
+    id = models.BigAutoField(primary_key=True)
+    film_id = models.UUIDField('film id')
+    event_type = models.CharField(
+        'event type',
+        max_length=16,
+        choices=FilmOutboxEvent.choices,
+    )
+    created_at = models.DateTimeField('created at', auto_now_add=True)
+    published_at = models.DateTimeField('published at', null=True, blank=True)
+
+    class Meta:
+        db_table = 'content"."film_outbox'
+        verbose_name = 'film outbox event'
+        verbose_name_plural = 'film outbox events'
+        indexes = [
+            # Частичный индекс: в очереди только неотправленные.
+            # Размер индекса не растёт вместе с журналом отправленных.
+            models.Index(
+                fields=['id'],
+                name='idx_film_outbox_pending',
+                condition=Q(published_at__isnull=True),
+            ),
+        ]
+
+    def __str__(self):
+        return f'{self.event_type}:{self.film_id}'
