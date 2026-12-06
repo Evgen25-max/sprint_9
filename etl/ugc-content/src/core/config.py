@@ -1,3 +1,5 @@
+"""Конфиг приложения: все поля обязательны, дефолтов нет."""
+
 from functools import cached_property
 from typing import Literal
 from urllib.parse import quote_plus
@@ -26,6 +28,10 @@ class Settings(BaseSettings):
     # --- JWT ---
     JWT_SECRET_KEY: str
     JWT_ALGORITHM: str
+
+    # --- auth-service: источник истины для token_version ---
+    AUTH_SERVICE_URL: str
+    INTERNAL_API_KEY: str
 
     # --- auth-redis: blacklist / user_ver. КРИТИЧЕН ---
     REDIS_AUTH_HOST: str
@@ -64,4 +70,7 @@ class Settings(BaseSettings):
     )
 
 
+# Значения полей приходят из окружения через pydantic-settings. mypy видит
+# dataclass_transform и требует передать все поля аргументами — ложное
+# срабатывание, подавляем точечно. Рантайм-валидация остаётся строгой.
 config = Settings()  # type: ignore[call-arg]

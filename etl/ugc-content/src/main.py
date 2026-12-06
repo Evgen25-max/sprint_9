@@ -18,6 +18,7 @@ from middleware.rate_limit import RateLimitMiddleware
 from middleware.request_id import RequestIDMiddleware
 from services.exceptions import (
     BookmarkNotFoundError,
+    FilmNotFoundError,
     ForbiddenError,
     InvalidVoteError,
     LikeNotFoundError,
@@ -62,23 +63,25 @@ async def lifespan(app: FastAPI):
         raise RuntimeError('Auth Redis unavailable at startup') from exc
     app.state.auth_redis = auth_redis
 
-    # 3. rate-limit redis — НЕ критичен.
+    ratelimit_redis = Redis(
+        host=config.RATELIMIT_REDIS_HOST,
+        port=config.RATELIMIT_REDIS_PORT,
+        db=config.RATELIMIT_REDIS_DB,
+        password=config.RATELIMIT_REDIS_PASSW,
+        socket_connect_timeout=config.REDIS_CONNECT_TIMEOUT,
+        socket_timeout=config.REDIS_SOCKET_TIMEOUT,
+        decode_responses=True,
+    )
+    app.state.ratelimit_redis = ratelimit_redis
     try:
-        rl = Redis(
-            host=config.RATELIMIT_REDIS_HOST,
-            port=config.RATELIMIT_REDIS_PORT,
-            db=config.RATELIMIT_REDIS_DB,
-            password=config.RATELIMIT_REDIS_PASSW,
-            socket_connect_timeout=config.REDIS_CONNECT_TIMEOUT,
-            socket_timeout=config.REDIS_SOCKET_TIMEOUT,
-            decode_responses=True,
-        )
-        await rl.ping()
-        app.state.ratelimit_redis = rl
+        await ratelimit_redis.ping()
         logger.info('Rate-limit Redis доступен')
     except Exception as exc:  # noqa: BLE001
-        app.state.ratelimit_redis = None
-        logger.warning('Rate-limit Redis недоступен: %s. Лимиты отключены.', exc)
+        logger.warning(
+            'Rate-limit Redis недоступен при старте: %s. '
+            'Лимиты временно fail-open, клиент переподключится сам.',
+            exc,
+        )
 
     logger.info('%s запущен', config.PROJECT_NAME)
     try:
@@ -86,8 +89,7 @@ async def lifespan(app: FastAPI):
     finally:
         logger.info('Остановка %s...', config.PROJECT_NAME)
         await auth_redis.aclose()
-        if app.state.ratelimit_redis is not None:
-            await app.state.ratelimit_redis.aclose()
+        await ratelimit_redis.aclose()
         await close_postgres()
 
 
@@ -122,6 +124,7 @@ def _error_response(request: Request, status_code: int, detail: str) -> JSONResp
     return response
 
 
+@app.exception_handler(FilmNotFoundError)
 @app.exception_handler(LikeNotFoundError)
 @app.exception_handler(BookmarkNotFoundError)
 @app.exception_handler(ReviewNotFoundError)
@@ -183,15 +186,14 @@ async def health_check() -> dict:
         deps['auth_redis'] = f'degraded: {type(exc).__name__}'
         ok = False
 
-    rl = getattr(app.state, 'ratelimit_redis', None)
-    if rl is None:
-        deps['ratelimit_redis'] = 'disabled'
-    else:
-        try:
-            await asyncio.wait_for(rl.ping(), timeout=3.0)
-            deps['ratelimit_redis'] = 'ok'
-        except Exception as exc:  # noqa: BLE001
-            deps['ratelimit_redis'] = f'degraded: {type(exc).__name__}'
+    # rate-limit не критичен: на общий статус не влияет, но состояние видно.
+    # Клиент теперь есть всегда, поэтому 'disabled' больше не встречается —
+    # недоступность честно показывается как degraded.
+    try:
+        await asyncio.wait_for(app.state.ratelimit_redis.ping(), timeout=3.0)
+        deps['ratelimit_redis'] = 'ok'
+    except Exception as exc:  # noqa: BLE001
+        deps['ratelimit_redis'] = f'degraded: {type(exc).__name__}'
 
     return {
         'status': 'ok' if ok else 'degraded',

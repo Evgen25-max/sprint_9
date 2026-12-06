@@ -1,4 +1,4 @@
-"""Бизнес-логика UGC. Владеет транзакциями: голос и счётчики — атомарно."""
+"""Бизнес-логика UGC. Владеет транзакциями."""
 
 import logging
 from uuid import UUID
@@ -42,6 +42,7 @@ class UGCService:
             raise
 
     # ---------------- Лайки ----------------
+
     async def set_like(self, user_id: UUID, film_id: UUID, score: int) -> LikeOut:
         row = await self.likes.upsert(user_id, film_id, score)
         await self._commit()
@@ -69,6 +70,7 @@ class UGCService:
         )
 
     # ---------------- Закладки ----------------
+
     async def add_bookmark(self, user_id: UUID, film_id: UUID) -> BookmarkOut:
         row = await self.bookmarks.add(user_id, film_id)
         await self._commit()
@@ -84,7 +86,9 @@ class UGCService:
         return [BookmarkOut.model_validate(row) for row in rows]
 
     # ---------------- Рецензии ----------------
+
     async def create_review(self, user_id: UUID, film_id: UUID, text: str) -> ReviewOut:
+        # reviews.create читает строку внутри своей транзакции — до commit.
         row = await self.reviews.create(user_id, film_id, text)
         await self._commit()
         return ReviewOut.model_validate(row)
@@ -92,10 +96,18 @@ class UGCService:
     async def list_reviews(
         self, film_id: UUID, sort: str, order: str, page: int, page_size: int
     ) -> ReviewPageOut:
-        rows = await self.reviews.list_by_film(
-            film_id, sort, order, page_size, (page - 1) * page_size
-        )
-        total = await self.reviews.count_by_film(film_id)
+        """items и total — из одного снапшота."""
+        await self._session.connection(execution_options={'isolation_level': 'REPEATABLE READ'})
+        try:
+            rows = await self.reviews.list_by_film(
+                film_id, sort, order, page_size, (page - 1) * page_size
+            )
+            total = await self.reviews.count_by_film(film_id)
+        except Exception:
+            await self._session.rollback()
+            raise
+        await self._session.commit()
+
         return ReviewPageOut(
             items=[ReviewOut.model_validate(row) for row in rows],
             total=total,
@@ -114,10 +126,12 @@ class UGCService:
     async def update_review(self, user: AuthUser, review_id: UUID, text: str) -> ReviewOut:
         await self._get_owned_review(user, review_id)
         await self.reviews.update_text(review_id, text)
-        await self._commit()
+        # Читаем ДО commit:
+        # конкурентная правка ждёт и не может подменить текст в нашем ответе.
         row = await self.reviews.get(review_id)
-        if row is None:  # pragma: no cover
+        if row is None:
             raise ReviewNotFoundError(review_id)
+        await self._commit()
         return ReviewOut.model_validate(row)
 
     async def delete_review(self, user: AuthUser, review_id: UUID) -> None:
@@ -126,6 +140,7 @@ class UGCService:
         await self._commit()
 
     # ---------------- Голоса за рецензии ----------------
+
     async def vote_review(self, user_id: UUID, review_id: UUID, value: int) -> ReviewOut:
         try:
             validate_vote_value(value)
@@ -141,11 +156,12 @@ class UGCService:
         delta_likes, delta_dislikes = vote_delta(old, value)
         if delta_likes or delta_dislikes:
             await self.reviews.apply_counters(review_id, delta_likes, delta_dislikes)
-        await self._commit()
 
+        # Счётчики в ответе — наши, а не чужого голоса, успевшего после commit.
         row = await self.reviews.get(review_id)
         if row is None:  # pragma: no cover
             raise ReviewNotFoundError(review_id)
+        await self._commit()
         return ReviewOut.model_validate(row)
 
     async def unvote_review(self, user_id: UUID, review_id: UUID) -> ReviewOut:
@@ -159,9 +175,9 @@ class UGCService:
         await self.reviews.delete_vote(review_id, user_id)
         delta_likes, delta_dislikes = vote_delta(old, None)
         await self.reviews.apply_counters(review_id, delta_likes, delta_dislikes)
-        await self._commit()
 
         row = await self.reviews.get(review_id)
         if row is None:  # pragma: no cover
             raise ReviewNotFoundError(review_id)
+        await self._commit()
         return ReviewOut.model_validate(row)

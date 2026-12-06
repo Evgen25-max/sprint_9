@@ -1,8 +1,9 @@
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Query, status
+from fastapi import APIRouter, Depends, status
 
 from api.deps import get_ugc_service
+from api.pagination import PaginationParams
 from core.auth import AuthUser, require_user
 from models.schemas import FilmRatingOut, LikeOut, LikeUpsert
 from services.ugc import UGCService
@@ -31,12 +32,11 @@ async def delete_like(
 
 @router.get('/likes/me', response_model=list[LikeOut], summary='Мои лайки')
 async def my_likes(
-    page: int = Query(1, ge=1),
-    page_size: int = Query(20, ge=1, le=100),
+    pagination: PaginationParams = Depends(),
     user: AuthUser = Depends(require_user),
     service: UGCService = Depends(get_ugc_service),
 ) -> list[LikeOut]:
-    return await service.list_likes(user.user_id, page, page_size)
+    return await service.list_likes(user.user_id, pagination.page, pagination.page_size)
 
 
 @router.get(

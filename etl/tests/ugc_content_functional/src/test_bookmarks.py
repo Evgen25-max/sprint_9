@@ -1,14 +1,13 @@
-import uuid
-
 import pytest
 from conftest import bearer, make_token
 from settings import API
 
 
 @pytest.mark.asyncio
-async def test_bookmark_idempotent(client):
+async def test_bookmark_idempotent(client, make_film):
     token, _ = make_token()
-    film_id = str(uuid.uuid4())
+    film_id = await make_film()
+
     async with client.put(f'{API}/bookmarks/{film_id}', headers=bearer(token)) as r:
         assert r.status == 200
         first = await r.json()
@@ -22,9 +21,9 @@ async def test_bookmark_idempotent(client):
 
 
 @pytest.mark.asyncio
-async def test_bookmark_delete(client):
+async def test_bookmark_delete(client, make_film):
     token, _ = make_token()
-    film_id = str(uuid.uuid4())
+    film_id = await make_film()
     async with client.put(f'{API}/bookmarks/{film_id}', headers=bearer(token)) as r:
         assert r.status == 200
     async with client.delete(f'{API}/bookmarks/{film_id}', headers=bearer(token)) as r:
@@ -34,10 +33,11 @@ async def test_bookmark_delete(client):
 
 
 @pytest.mark.asyncio
-async def test_bookmarks_are_private(client):
+async def test_bookmarks_are_private(client, make_film):
     token_a, _ = make_token()
     token_b, _ = make_token()
-    async with client.put(f'{API}/bookmarks/{uuid.uuid4()}', headers=bearer(token_a)) as r:
+    film_id = await make_film()
+    async with client.put(f'{API}/bookmarks/{film_id}', headers=bearer(token_a)) as r:
         assert r.status == 200
     async with client.get(f'{API}/bookmarks/me', headers=bearer(token_b)) as r:
         assert await r.json() == []

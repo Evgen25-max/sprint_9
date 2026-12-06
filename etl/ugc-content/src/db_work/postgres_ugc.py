@@ -1,4 +1,9 @@
-"""Доступ к данным UGC. Репозитории НЕ коммитят — транзакцией владеет сервис."""
+"""Доступ к данным UGC. Репозитории НЕ коммитят — транзакцией владеет сервис.
+
+Нарушение FK на films.id означает, что фильма нет в каталоге: это 404,
+а не 503. Имя констрейнта разбирается явно, чтобы не спутать его с
+uq_reviews_user_film (409).
+"""
 
 import uuid
 from typing import Any
@@ -9,7 +14,26 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from models.ugc import Bookmark, Like, Review, ReviewVote
-from services.exceptions import ReviewAlreadyExistsError
+from services.exceptions import FilmNotFoundError, ReviewAlreadyExistsError
+
+# Имена FK-констрейнтов, нарушение которых = фильм не найден
+FILM_FK_CONSTRAINTS = (
+    'fk_likes_film_id',
+    'fk_reviews_film_id',
+    'fk_bookmarks_film_id',
+)
+REVIEW_UNIQUE_CONSTRAINT = 'uq_reviews_user_film'
+
+
+def _violation(exc: IntegrityError) -> str:
+    """Имя нарушенного констрейнта: asyncpg отдаёт атрибутом, иначе — из текста."""
+    name = getattr(exc.orig, 'constraint_name', None)
+    return str(name) if name else str(exc.orig)
+
+
+def _is_film_violation(exc: IntegrityError) -> bool:
+    detail = _violation(exc)
+    return any(name in detail for name in FILM_FK_CONSTRAINTS)
 
 
 class LikesRepository:
@@ -26,8 +50,14 @@ class LikesRepository:
             )
             .returning(Like.user_id, Like.film_id, Like.score, Like.created_at, Like.updated_at)
         )
-        result = await self._session.execute(stmt)
-        return dict(result.mappings().one())
+        try:
+            result = await self._session.execute(stmt)
+            return dict(result.mappings().one())
+        except IntegrityError as exc:
+            await self._session.rollback()
+            if _is_film_violation(exc):
+                raise FilmNotFoundError(film_id) from exc
+            raise
 
     async def delete(self, user_id: uuid.UUID, film_id: uuid.UUID) -> bool:
         stmt = (
@@ -97,7 +127,11 @@ class ReviewsRepository:
             review_id = result.scalar_one()
         except IntegrityError as exc:
             await self._session.rollback()
-            raise ReviewAlreadyExistsError(film_id) from exc
+            if _is_film_violation(exc):
+                raise FilmNotFoundError(film_id) from exc
+            if REVIEW_UNIQUE_CONSTRAINT in _violation(exc):
+                raise ReviewAlreadyExistsError(film_id) from exc
+            raise
         row = await self.get(review_id)
         if row is None:  # pragma: no cover
             raise RuntimeError('Рецензия не найдена сразу после вставки')
@@ -188,22 +222,28 @@ class BookmarksRepository:
         self._session = session
 
     async def add(self, user_id: uuid.UUID, film_id: uuid.UUID) -> dict[str, Any]:
+        """Идемпотентно: DO UPDATE сохраняет прежний added_at и всегда возвращает строку.
+
+        Вариант DO NOTHING + отдельный SELECT давал гонку: между командами
+        конкурентный DELETE — и .one() бросал NoResultFound -> 503.
+        """
         stmt = (
             pg_insert(Bookmark)
             .values(user_id=user_id, film_id=film_id)
-            .on_conflict_do_nothing(index_elements=['user_id', 'film_id'])
+            .on_conflict_do_update(
+                index_elements=['user_id', 'film_id'],
+                set_={'added_at': Bookmark.added_at},
+            )
             .returning(Bookmark.user_id, Bookmark.film_id, Bookmark.added_at)
         )
-        row = (await self._session.execute(stmt)).mappings().one_or_none()
-        if row is not None:
+        try:
+            row = (await self._session.execute(stmt)).mappings().one()
             return dict(row)
-        # повторное добавление — идемпотентно, дату не сдвигаем
-        existing = await self._session.execute(
-            select(Bookmark.user_id, Bookmark.film_id, Bookmark.added_at).where(
-                Bookmark.user_id == user_id, Bookmark.film_id == film_id
-            )
-        )
-        return dict(existing.mappings().one())
+        except IntegrityError as exc:
+            await self._session.rollback()
+            if _is_film_violation(exc):
+                raise FilmNotFoundError(film_id) from exc
+            raise
 
     async def delete(self, user_id: uuid.UUID, film_id: uuid.UUID) -> bool:
         stmt = (

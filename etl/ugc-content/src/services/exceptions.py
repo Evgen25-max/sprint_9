@@ -5,6 +5,14 @@ class UGCError(Exception):
     """Базовая ошибка домена."""
 
 
+class FilmNotFoundError(UGCError):
+    """Фильма нет в локальной реплике справочника (FK films.id)."""
+
+    def __init__(self, film_id: UUID) -> None:
+        self.film_id = film_id
+        super().__init__(f'Фильм {film_id} не найден в каталоге')
+
+
 class LikeNotFoundError(UGCError):
     def __init__(self, film_id: UUID) -> None:
         super().__init__(f'Лайк фильма {film_id} не найден')

@@ -32,7 +32,25 @@ services:
       retries: 5
     networks: [ugc_content_net]
 
-  # Миграции + приложение в одном контейнере:
+  # Заглушка internal API auth-service: отвечает на
+  # GET /api/v1/internal/users/{id}/token-version.
+  # stdlib-HTTP без зависимостей
+  auth-stub:
+    image: python:3.12-slim
+    working_dir: /stub
+    command: ["python", "app.py"]
+    volumes:
+      - ./auth_stub:/stub:ro
+    environment:
+      INTERNAL_API_KEY: test-internal-key
+      STUB_PORT: 8000
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
+    networks: [ugc_content_net]
+
   ugc-content:
     build:
       context: ../../ugc-content
@@ -53,7 +71,6 @@ services:
       UGC_CONTENT_SCHEMA: ugc_content
       UGC_CONTENT_APP_USER: ugc_content_app
       UGC_CONTENT_APP_PASSWORD: secret_ugc_app
-      # admin-креды нужны только для alembic внутри этого же контейнера
       UGC_CONTENT_ADMIN_USER: ugc_content_admin
       UGC_CONTENT_ADMIN_PASSWORD: secret_ugc_admin
       POSTGRES_ECHO: "False"
@@ -63,6 +80,8 @@ services:
       PG_POOL_RECYCLE: 1800
       JWT_SECRET_KEY: test-jwt-secret-key-for-ugc-content
       JWT_ALGORITHM: HS256
+      AUTH_SERVICE_URL: http://auth-stub:8000
+      INTERNAL_API_KEY: test-internal-key
       REDIS_AUTH_HOST: auth-redis
       REDIS_AUTH_PORT: 6379
       REDIS_AUTH_PASSW: test-auth-redis-pass
@@ -81,6 +100,8 @@ services:
       postgres:
         condition: service_healthy
       auth-redis:
+        condition: service_healthy
+      auth-stub:
         condition: service_healthy
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8004/health')"]

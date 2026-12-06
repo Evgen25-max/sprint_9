@@ -53,6 +53,7 @@ services:
     build: app
     expose:
       - "8000"
+      - "8001"
     env_file:
       - ./.env
     volumes:
@@ -321,6 +322,7 @@ services:
       /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka-1:9092,kafka-2:9092,kafka-3:9092 --create --if-not-exists --topic ugc.video_events --partitions 1 --replication-factor 3 --config min.insync.replicas=2 &&
       /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka-1:9092,kafka-2:9092,kafka-3:9092 --create --if-not-exists --topic ugc.search_events --partitions 1 --replication-factor 3 --config min.insync.replicas=2 &&
       /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka-1:9092,kafka-2:9092,kafka-3:9092 --create --if-not-exists --topic ugc.dlq --partitions 1 --replication-factor 3 --config min.insync.replicas=2 &&
+      /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka-1:9092,kafka-2:9092,kafka-3:9092 --create --if-not-exists --topic catalog.films --partitions 3 --replication-factor 3 --config min.insync.replicas=2 &&
       echo 'Topics ready'"
     networks: [default]
     restart: "no"
@@ -461,11 +463,13 @@ services:
       alembic upgrade head &&
       echo 'Migrations completed successfully!'
       "
-    env_file:
-      - ./.env
     environment:
       UGC_CONTENT_HOST: theatre-db
       UGC_CONTENT_PORT: 5432
+      UGC_CONTENT_DB: ${UGC_CONTENT_DB}
+      UGC_CONTENT_SCHEMA: ${UGC_CONTENT_SCHEMA}
+      UGC_CONTENT_ADMIN_USER: ${UGC_CONTENT_ADMIN_USER}
+      UGC_CONTENT_ADMIN_PASSWORD: ${UGC_CONTENT_ADMIN_PASSWORD}
     depends_on:
       theatre-db:
         condition: service_healthy
@@ -476,17 +480,36 @@ services:
     build: ./ugc-content
     expose:
       - "8004"
-    env_file:
-      - ./.env
     environment:
+      UGC_CONTENT_PROJECT_NAME: ${UGC_CONTENT_PROJECT_NAME}
       UGC_CONTENT_HOST: theatre-db
       UGC_CONTENT_PORT: 5432
+      UGC_CONTENT_DB: ${UGC_CONTENT_DB}
+      UGC_CONTENT_SCHEMA: ${UGC_CONTENT_SCHEMA}
+      UGC_CONTENT_APP_USER: ${UGC_CONTENT_APP_USER}
+      UGC_CONTENT_APP_PASSWORD: ${UGC_CONTENT_APP_PASSWORD}
+      POSTGRES_ECHO: ${POSTGRES_ECHO}
+      PG_POOL_SIZE: ${PG_POOL_SIZE}
+      PG_MAX_OVERFLOW: ${PG_MAX_OVERFLOW}
+      PG_POOL_TIMEOUT: ${PG_POOL_TIMEOUT}
+      PG_POOL_RECYCLE: ${PG_POOL_RECYCLE}
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY}
+      JWT_ALGORITHM: ${JWT_ALGORITHM}
+      AUTH_SERVICE_URL: http://auth-service:8001
+      INTERNAL_API_KEY: ${INTERNAL_API_KEY}
       REDIS_AUTH_HOST: auth-redis
       REDIS_AUTH_PORT: 6380
       REDIS_AUTH_PASSW: ${REDIS_AUTH_PASSW}
+      REDIS_AUTH_DB: ${REDIS_AUTH_DB}
+      REDIS_CONNECT_TIMEOUT: ${REDIS_CONNECT_TIMEOUT}
+      REDIS_SOCKET_TIMEOUT: ${REDIS_SOCKET_TIMEOUT}
       RATELIMIT_REDIS_HOST: redis
       RATELIMIT_REDIS_PORT: ${REDIS_PORT:-6379}
       RATELIMIT_REDIS_PASSW: ${REDIS_PASSW}
+      RATELIMIT_REDIS_DB: ${RATELIMIT_REDIS_DB}
+      RATE_LIMIT_REQUESTS: ${RATE_LIMIT_REQUESTS}
+      RATE_LIMIT_PERIOD: ${RATE_LIMIT_PERIOD}
+      OTEL_TRACES_EXPORTER: ${OTEL_TRACES_EXPORTER}
       OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4317
     volumes:
       - ugc_content_logs:/opt/app/src/logs
@@ -497,6 +520,8 @@ services:
         condition: service_healthy
       theatre-db:
         condition: service_healthy
+      auth-service:
+        condition: service_started
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8004/health')"]
       interval: 10s
@@ -506,6 +531,65 @@ services:
     mem_limit: 384m
     networks: [default]
     restart: unless-stopped
+
+  # ==================== SPRINT 9: catalog-relay (outbox -> Kafka) ====================
+  catalog-relay:
+    build: app
+    entrypoint: ["python"]
+    command: ["manage.py", "relay_film_outbox"]
+    environment:
+      # Django ORM: подключение к БД каталога
+      POSTGRES_HOST: theatre-db
+      POSTGRES_PORT: 5432
+      POSTGRES_DB: theatre
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      SECRET_KEY: ${SECRET_KEY}
+      DEBUG: "False"
+      POSTGRES_ECHO: "False"
+      # Relay: Kafka
+      CATALOG_FILMS_TOPIC: catalog.films
+      KAFKA_BOOTSTRAP_SERVERS: kafka-1:9092,kafka-2:9092,kafka-3:9092
+      # Опционально: трассировка
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4317
+    expose:
+      - "9103"
+    depends_on:
+      service:
+        condition: service_started
+      kafka-init:
+        condition: service_completed_successfully
+    networks: [default]
+    restart: unless-stopped
+    mem_limit: 192m
+
+  # ==================== SPRINT 9: ugc-content-sync (Kafka -> реплика films) ====================
+  ugc-content-sync:
+    build: ./ugc-content-sync
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: ${KAFKA_BOOTSTRAP_SERVERS}
+      CATALOG_FILMS_TOPIC: catalog.films
+      UGC_CONTENT_HOST: theatre-db
+      UGC_CONTENT_PORT: 5432
+      UGC_CONTENT_DB: ${UGC_CONTENT_DB}
+      UGC_CONTENT_SCHEMA: ${UGC_CONTENT_SCHEMA}
+      UGC_CONTENT_APP_USER: ${UGC_CONTENT_APP_USER}
+      UGC_CONTENT_APP_PASSWORD: ${UGC_CONTENT_APP_PASSWORD}
+      CATALOG_SERVICE_URL: http://service:8001
+      INTERNAL_API_KEY: ${INTERNAL_API_KEY}
+      METRICS_PORT: 9102
+    expose:
+      - "9102"
+    depends_on:
+      ugc-content-migrations:
+        condition: service_completed_successfully
+      kafka-init:
+        condition: service_completed_successfully
+      service:
+        condition: service_started
+    networks: [default]
+    restart: unless-stopped
+    mem_limit: 192m
 
 volumes:
   postgres_data:
