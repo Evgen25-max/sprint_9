@@ -25,10 +25,17 @@ def test_defaults():
 
 
 def test_bounds():
-    assert _default('page').ge == 1
+    page = _default('page')
     page_size = _default('page_size')
-    assert page_size.ge == 1
-    assert page_size.le == 100
+    constraints = {
+        type(item).__name__: item
+        for item in page_size.metadata
+    }
+    assert page.metadata[0].ge == 1
+    assert constraints['Ge'].ge == 1
+    assert constraints['Le'].le == 100
+
+
 
 
 def test_descriptions_present():
